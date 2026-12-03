@@ -2,7 +2,7 @@ import { account,bundle,materialOrder } from './bundle.js';
 import { quality,validateReference } from './quality.js';
 import { DatabaseSync } from 'node:sqlite';
 import { analyse } from './analysis.js';
-import { document,edition,key,registry,review } from './input.js';
+import { document, edition, fields, integer, key, list, object, registry, review, word } from './input.js';
 import { conflicts,digest,formEvidence } from './evidence.js';
 import type { Evidence } from './evidence.js';
 import type { Analysis,Document,Edition,Registry,Review } from './model.js';
@@ -13,6 +13,15 @@ import { triage } from './triage.js';
 import { auditPassages,inspectWindow } from './inspection.js';
 import { Search } from './search.js';
 import { editorialDelta } from './delta.js';
+import {
+  compileReading, enumerateReadings, fragmentBase, searchFragmentVisible,
+} from './fragments.js';
+import type { CompiledReading, FragmentBase, ReadingChoice } from './fragments.js';
+import {
+  auditExportedReading, buildFragmentPacket, fragmentQualityReport, fragmentReadingDelta,
+  readingVersionInput, sealVersion, verifyFragmentPacket,
+} from './fragment-evidence.js';
+import type { SealedReadingVersion } from './fragment-evidence.js';
 
 interface ImportReceipt extends ReturnType<typeof account> {
   id:string;
@@ -57,6 +66,21 @@ CREATE TABLE IF NOT EXISTS editions (
   evidence TEXT NOT NULL,
   evidence_digest TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS fragments (
+  id TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  fingerprint TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS reading_versions (
+  id TEXT PRIMARY KEY,
+  base TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  document TEXT NOT NULL,
+  document_revision INTEGER NOT NULL,
+  UNIQUE(base,revision)
+) STRICT;
 `;
 const limit=10_000;
 const engine='voice-index-v1';
@@ -84,6 +108,16 @@ interface EditionRow {
   manifest_digest:string;
   evidence:string;
   evidence_digest:string;
+}
+
+interface ReadingVersionRow {
+  id:string;
+  base:string;
+  revision:number;
+  payload:string;
+  fingerprint:string;
+  document:string;
+  document_revision:number;
 }
 
 interface Compared {
@@ -309,7 +343,8 @@ export class Repository {
     const reviews=work.reviews.map(review).sort((a,b)=>a.id.localeCompare(b.id,'en'));
     need(new Set(reviews.map(item=>item.id)).size===reviews.length,'duplicate-review','同一次导入中复核编号重复');
     const manifest=edition(work.edition);
-    const source=digest({engine,order,reviews,manifest});
+    const source=digest({engine,order,reviews,manifest,
+      fragments:work.fragments,readingVersions:work.readingVersions});
     return this.transact(()=>{
       const previous=this.db.prepare('SELECT * FROM imports WHERE id=?').get(work.id);
       if(previous) {
@@ -321,6 +356,8 @@ export class Repository {
       }
       const included=order.map(raw=>this.putDocument(raw));
       for(const review of reviews) this.putReview(review);
+      for(const fragment of work.fragments) this.putFragment(fragment);
+      for(const version of work.readingVersions) this.putReadingVersion(version);
       const editionResult=this.putEdition(manifest);
       const data=this.load(manifest.id);
       const result={id:work.id,edition:editionResult.id,
@@ -395,6 +432,270 @@ export class Repository {
     return {before,after,oldDigest:a.evidenceDigest,newDigest:b.evidenceDigest,
       ...editorialDelta(a.evidence,b.evidence)};
   }
+
+  /* ---------------- 残片底本、补读解释与版本说明 ---------------- */
+
+  private fragmentRow(id:string) {
+    return this.db.prepare('SELECT id,payload,fingerprint FROM fragments WHERE id=?').get(id) as
+      { id:string; payload:string; fingerprint:string } | undefined;
+  }
+
+  private loadFragment(id:string): FragmentBase {
+    const row=this.fragmentRow(id);
+    need(row,'missing-fragment','没有这个残片底本',404);
+    const base=stored<FragmentBase>(String(row.payload),String(row.fingerprint),'残片底本');
+    need(base.id===row.id,'integrity-error','残片底本编号不一致',500);
+    return base;
+  }
+
+  putFragment(raw:unknown) {
+    const base=fragmentBase(raw);
+    const fingerprint=digest(base);
+    return this.transact(()=>{
+      const row=this.fragmentRow(base.id);
+      if(row) {
+        stored<FragmentBase>(String(row.payload),String(row.fingerprint),'残片底本');
+        need(row.fingerprint===fingerprint,'material-conflict','相同残片底本编号已有不同内容',409);
+        return {id:base.id,fingerprint,created:false};
+      }
+      this.db.prepare('INSERT INTO fragments VALUES(?,?,?)')
+        .run(base.id,JSON.stringify(base),fingerprint);
+      return {id:base.id,fingerprint,created:true};
+    });
+  }
+
+  fragment(id:string) {
+    const base=this.loadFragment(id);
+    return {id:base.id,fingerprint:digest(base),fragment:base};
+  }
+
+  private readCompileBody(raw:unknown) {
+    const data=object(raw,'reading compile');
+    fields(data,['choices','confirmations'],'reading compile');
+    const choices: ReadingChoice[] = Array.isArray(data.choices)
+      ? list(data.choices,'choices',1,200,(item,path)=>{
+          const row=object(item,path); fields(row,['gap','candidate'],path);
+          return {gap:key(row.gap,path+'.gap'),candidate:key(row.candidate,path+'.candidate')};
+        })
+      : Object.entries(object(data.choices,'choices')).map(([gap,candidate])=>({
+          gap:key(gap,'choices.gap'),
+          candidate:key(candidate,'choices.'+gap),
+        }));
+    const confirmations = data.confirmations===undefined ? undefined
+      : list(data.confirmations,'confirmations',0,20,(item,path)=>{
+          const row=object(item,path);
+          fields(row,['gap','candidate','material','note'],path);
+          return {
+            gap:key(row.gap,path+'.gap'), candidate:key(row.candidate,path+'.candidate'),
+            material:key(row.material,path+'.material'),
+            note:row.note===undefined?undefined:word(row.note,path+'.note',300),
+          };
+        });
+    return {choices,confirmations};
+  }
+
+  private compiledView(base:FragmentBase,c:CompiledReading) {
+    return {
+      base:base.id, choiceKey:c.choiceKey, coherent:c.coherent,
+      issues:c.structuralIssues, text:c.text, baseText:c.baseText,
+      pageMap:c.pageMap, basePages:c.basePages, segments:c.segments, gaps:c.gaps,
+      analysis:c.analysis,
+    };
+  }
+
+  enumerateFragments(id:string,raw:unknown={}) {
+    const base=this.loadFragment(id);
+    let limit:number|undefined;
+    if(raw!==null&&raw!==undefined) {
+      const data=object(raw,'enumeration');
+      fields(data,['limit'],'enumeration');
+      if(data.limit!==undefined) limit=integer(data.limit,'limit',1,20000);
+    }
+    return {...enumerateReadings(base,this.registry,{limit}),base:id};
+  }
+
+  compileFragment(id:string,raw:unknown) {
+    const base=this.loadFragment(id);
+    const {choices,confirmations}=this.readCompileBody(raw);
+    const compiled=compileReading(base,choices,{registry:this.registry,confirmations});
+    return this.compiledView(base,compiled);
+  }
+
+  searchFragment(id:string,raw:unknown) {
+    const base=this.loadFragment(id);
+    const data=object(raw,'fragment search');
+    fields(data,['text'],'fragment search');
+    const text=word(data.text,'text',200);
+    return {base:id,text,hits:searchFragmentVisible(base,text)};
+  }
+
+  private loadReadingVersion(baseId:string,revision:number) {
+    const row=this.db.prepare('SELECT * FROM reading_versions WHERE base=? AND revision=?')
+      .get(baseId,revision) as unknown as ReadingVersionRow | undefined;
+    need(row,'missing-reading-version','没有这个补读说明版本',404);
+    const version=stored<SealedReadingVersion>(String(row.payload),String(row.fingerprint),'补读版本');
+    need(version.base===row.base&&version.revision===row.revision,
+      'integrity-error','补读版本编号不一致',500);
+    return {row,version};
+  }
+
+  putReadingVersion(raw:unknown) {
+    const probe=object(raw,'reading version');
+    const baseId=key(probe.base,'version.base');
+    const base=this.loadFragment(baseId);
+    const input=readingVersionInput(raw,base);
+    return this.transact(()=>{
+      const byId=this.db.prepare('SELECT * FROM reading_versions WHERE id=?')
+        .get(input.id) as unknown as ReadingVersionRow | undefined;
+      if(byId) {
+        const loaded=stored<SealedReadingVersion>(String(byId.payload),String(byId.fingerprint),'补读版本');
+        need(loaded.fingerprint===sealVersion(base,input,
+          compileReading(base,input.choices,{registry:this.registry,confirmations:input.confirmations,
+            revision:input.revision})).fingerprint,
+        'version-id-conflict','相同补读版本编号已有不同内容',409);
+        return {id:input.id,base:base.id,revision:input.revision,
+          fingerprint:String(byId.fingerprint),created:false};
+      }
+      const sameRev=this.db.prepare('SELECT id FROM reading_versions WHERE base=? AND revision=?')
+        .get(base.id,input.revision);
+      need(!sameRev,'version-revision-conflict','该残片已有同一序号的补读说明',409);
+      if(input.revision>1) {
+        const parent=this.db.prepare('SELECT id FROM reading_versions WHERE base=? AND revision=?')
+          .get(base.id,input.parent);
+        need(parent,'missing-parent-version','先封存紧邻的上一版补读说明',409);
+      }
+      const compiled=compileReading(base,input.choices,{registry:this.registry,
+        confirmations:input.confirmations,revision:input.revision});
+      const sealed=sealVersion(base,input,compiled);
+      const documentInput={
+        id:base.id, revision:input.revision, parent:input.parent, title:base.title,
+        text:compiled.text, kind:'archive' as const, lineage:base.id,
+        passages:[{id:'reading',start:0,end:compiled.text.length,world:base.world,
+          anchor:base.anchor,narrator:base.narrator}],
+        cues:compiled.document.cues,
+      };
+      const docResult=this.putDocument(documentInput);
+      this.db.prepare('INSERT INTO reading_versions VALUES(?,?,?,?,?,?,?)')
+        .run(sealed.id,base.id,input.revision,JSON.stringify(sealed),digest(sealed),
+          base.id,input.revision);
+      return {id:sealed.id,base:base.id,revision:input.revision,fingerprint:digest(sealed),
+        document:base.id,documentRevision:input.revision,
+        documentFingerprint:docResult.fingerprint,analysisDigest:docResult.analysisDigest,created:true};
+    });
+  }
+
+  readingVersion(baseId:string,revision:number) {
+    const base=this.loadFragment(baseId);
+    const {version}=this.loadReadingVersion(baseId,revision);
+    const compiled=compileReading(base,version.choices,{registry:this.registry,
+      confirmations:version.confirmations,revision});
+    const document=this.document(base.id,revision);
+    return {base:base.id,revision,version,thisCompiled:this.compiledView(base,compiled),document};
+  }
+
+  fragmentCompare(baseId:string,before:number,after:number) {
+    const base=this.loadFragment(baseId);
+    const a=this.loadReadingVersion(baseId,before);
+    const b=this.loadReadingVersion(baseId,after);
+    const ca=compileReading(base,a.version.choices,{registry:this.registry,
+      confirmations:a.version.confirmations,revision:before});
+    const cb=compileReading(base,b.version.choices,{registry:this.registry,
+      confirmations:b.version.confirmations,revision:after});
+    const delta=fragmentReadingDelta(base,a.version,b.version,ca,cb);
+    const beforeEvidence=this.document(base.id,before).evidence;
+    const afterEvidence=this.document(base.id,after).evidence;
+    return {...delta,base:base.id,editionDelta:editorialDelta(beforeEvidence,afterEvidence)};
+  }
+
+  fragmentPackets(baseId:string,raw:unknown) {
+    const data=object(raw,'fragment packets');
+    fields(data,['revision','revisions'],'fragment packets');
+    let revisions:number[];
+    if(data.revisions!==undefined) {
+      revisions=list(data.revisions,'revisions',1,10,(item,path)=>integer(item,path,1,10000));
+    } else {
+      revisions=[integer(data.revision??1,'revision',1,10000)];
+    }
+    need(new Set(revisions).size===revisions.length,'duplicate-revision','证据包版本不能重复');
+    const base=this.loadFragment(baseId);
+    const packets=revisions.map(revision=>{
+      const {version}=this.loadReadingVersion(baseId,revision);
+      const compiled=compileReading(base,version.choices,{registry:this.registry,
+        confirmations:version.confirmations,revision});
+      return buildFragmentPacket(base,version,compiled,revision);
+    });
+    return {base:baseId,packets};
+  }
+
+  verifyFragment(raw:unknown) {
+    return verifyFragmentPacket(raw);
+  }
+
+  fragmentAudit(baseId:string,raw:unknown) {
+    const base=this.loadFragment(baseId);
+    const data=object(raw,'fragment audit');
+    fields(data,['revision','packet','export'],'fragment audit');
+    if(data.packet!==undefined) {
+      return {...verifyFragmentPacket(data.packet,base),base:baseId};
+    }
+    const revision=integer(data.revision??1,'revision',1,10000);
+    const {version}=this.loadReadingVersion(baseId,revision);
+    const compiled=compileReading(base,version.choices,{registry:this.registry,
+      confirmations:version.confirmations,revision});
+    if(data.export!==undefined) {
+      const exported=object(data.export,'exported reading');
+      const findings=auditExportedReading(base,compiled,exported as Parameters<typeof auditExportedReading>[2]);
+      return {base:baseId,revision,findings,valid:findings.length===0};
+    }
+    const packet=buildFragmentPacket(base,version,compiled,revision);
+    return {base:baseId,revision,packet,verification:verifyFragmentPacket(packet,base)};
+  }
+
+  fragmentQuality(baseId:string,raw:unknown) {
+    const base=this.loadFragment(baseId);
+    const data=object(raw,'fragment quality');
+    fields(data,['revision','documents','marks','unresolved'],'fragment quality');
+    const explicitRevision=data.revision===undefined?undefined:integer(data.revision,'revision',1,10000);
+    const refs=list(data.documents,'documents',1,35,(item,path)=>{
+      const d=object(item,path); fields(d,['id','revision'],path);
+      return {id:key(d.id,path+'.id'),revision:integer(d.revision,path+'.revision',1,10000)};
+    });
+    const local=new Map<string,string>();
+    for(const ref of refs) {
+      const material=this.material(ref.id,ref.revision);
+      local.set(ref.id+'/'+ref.revision,material.doc.text);
+    }
+    const reference=validateReference(
+      {documents:data.documents,marks:data.marks,unresolved:data.unresolved},
+      this.registry,local);
+    const target=refs.find(ref=>ref.id===base.id&&ref.revision===explicitRevision) ??
+      refs.find(ref=>ref.id===base.id) ?? refs[0];
+    const revision=explicitRevision??target.revision;
+    const material=this.material(base.id,revision);
+    const entries=formEvidence(material.doc,material.result,this.registryDigest);
+    const {version}=this.loadReadingVersion(base.id,revision);
+    const compiled=compileReading(base,version.choices,{registry:this.registry,
+      confirmations:version.confirmations,revision});
+    const report=fragmentQualityReport(base,compiled,entries,reference);
+    return {base:base.id,revision,...report};
+  }
+
+  /* 常见命名别名，便于不同入口按领域名称调用同一套档案操作。 */
+  registerFragment(raw:unknown) { return this.putFragment(raw); }
+  getFragment(id:string) { return this.fragment(id); }
+  listReadings(id:string,raw?:unknown) { return this.enumerateFragments(id,raw ?? {}); }
+  enumerateFragmentReadings(id:string,raw?:unknown) { return this.enumerateFragments(id,raw ?? {}); }
+  compileFragmentReading(id:string,raw:unknown) { return this.compileFragment(id,raw); }
+  searchFragmentText(id:string,raw:unknown) { return this.searchFragment(id,raw); }
+  sealReadingVersion(raw:unknown) { return this.putReadingVersion(raw); }
+  getReadingVersion(baseId:string,revision:number) { return this.readingVersion(baseId,revision); }
+  compareReadingVersions(baseId:string,before:number,after:number) {
+    return this.fragmentCompare(baseId,before,after);
+  }
+  fragmentEvidencePackets(baseId:string,raw:unknown) { return this.fragmentPackets(baseId,raw); }
+  verifyFragmentPacketRaw(raw:unknown) { return this.verifyFragment(raw); }
+  auditFragment(id:string,raw:unknown) { return this.fragmentAudit(id,raw); }
+  fragmentQualityCheck(id:string,raw:unknown) { return this.fragmentQuality(id,raw); }
 
   history(document:unknown,after:number,limit:number) {
     const id=key(document,'document');

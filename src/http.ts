@@ -72,7 +72,21 @@ function named(name:string,part:string) {
 
 async function handle(repository:Repository,req:IncomingMessage,res:ServerResponse) {
   const {segments,query}=path(req);
-  const [resource,id,action]=segments;
+  let [resource,id,action]=segments;
+  // 残片子系统的路径别名，便于按领域用词访问同一组接口。
+  const resourceAliases:Record<string,string>={
+    fragment:'fragments','fragment-bases':'fragments',fragmentbases:'fragments',
+    lacuna:'fragments',lacunae:'fragments',folio:'fragments',folios:'fragments',
+    restoration:'fragments',restorations:'fragments',
+  };
+  const actionAliases:Record<string,string>={
+    enumeration:'enumerate',interpretations:'enumerate',readings:'enumerate',
+    interpret:'compile',build:'compile',
+    reading:'versions',notes:'versions',
+    packet:'packets',diff:'compare',delta:'compare',check:'quality',find:'search',
+  };
+  if(resourceAliases[resource]) resource=resourceAliases[resource];
+  if(actionAliases[action]) action=actionAliases[action];
   if(segments.length===1) {
     parameters(query,[]);
     if(resource===''||resource==='health') {
@@ -87,7 +101,18 @@ async function handle(repository:Repository,req:IncomingMessage,res:ServerRespon
     }
     if(resource==='verify') {
       method(req,res,'POST');
-      send(res,200,verifyPacket(await read(req)));
+      const body=await read(req);
+      const result=body!==null&&typeof body==='object'&&
+        (body as {schema?:unknown}).schema==='fragment-packet-1'
+        ? repository.verifyFragment(body)
+        : verifyPacket(body);
+      send(res,200,result);
+      return;
+    }
+    if(resource==='fragments') {
+      method(req,res,'POST');
+      const result=repository.putFragment(await read(req));
+      send(res,result.created?201:200,result);
       return;
     }
     if(resource==='bundles') {
@@ -185,6 +210,52 @@ async function handle(repository:Repository,req:IncomingMessage,res:ServerRespon
       }
       return;
     }
+  }
+  if(resource==='fragments'&&segments.length===2&&id) {
+    parameters(query,[]);
+    if(id==='verify') {
+      method(req,res,'POST');
+      send(res,200,repository.verifyFragment(await read(req)));
+      return;
+    }
+    method(req,res,'GET');
+    send(res,200,repository.fragment(named(id,'fragment')));
+    return;
+  }
+  if(resource==='fragments'&&segments.length===3&&id) {
+    const name=named(id,'fragment');
+    parameters(query,[]);
+    if(action==='versions') {
+      method(req,res,'POST');
+      const result=repository.putReadingVersion(await read(req));
+      send(res,result.created?201:200,result);
+      return;
+    }
+    if(['enumerate','compile','search','compare','packets','audit','quality'].includes(action)) {
+      method(req,res,'POST');
+      const body=await read(req);
+      if(action==='enumerate') send(res,200,repository.enumerateFragments(name,body));
+      else if(action==='compile') send(res,200,repository.compileFragment(name,body));
+      else if(action==='search') send(res,200,repository.searchFragment(name,body));
+      else if(action==='packets') send(res,200,repository.fragmentPackets(name,body));
+      else if(action==='audit') send(res,200,repository.fragmentAudit(name,body));
+      else if(action==='quality') send(res,200,repository.fragmentQuality(name,body));
+      else {
+        const compared=object(body,'fragment compare');
+        fields(compared,['before','after'],'fragment compare');
+        send(res,200,repository.fragmentCompare(name,
+          integer(compared.before,'before',1,10000),
+          integer(compared.after,'after',1,10000)));
+      }
+      return;
+    }
+  }
+  if(resource==='fragments'&&segments.length===4&&id&&action==='versions') {
+    method(req,res,'GET');
+    parameters(query,[]);
+    send(res,200,repository.readingVersion(named(id,'fragment'),
+      digits(segments[3]??null,'revision',1,10000)));
+    return;
   }
   throw new TextError('not-found','没有此资源',404);
 }

@@ -16,16 +16,20 @@ export interface BundleDraft {
   documents:unknown[];
   reviews:unknown[];
   edition:unknown;
+  fragments:unknown[];
+  readingVersions:unknown[];
 }
 
 export function bundle(raw:unknown):BundleDraft {
   const data=object(raw,'bundle');
-  fields(data,['id','documents','reviews','edition'],'bundle');
+  fields(data,['id','documents','reviews','edition','fragments','readingVersions'],'bundle');
   return {
     id:key(data.id,'bundle.id'),
     documents:list(data.documents,'bundle.documents',1,50,(x,f)=>object(x,f)),
     reviews:list(data.reviews??[],'bundle.reviews',0,1000,(x,f)=>object(x,f)),
     edition:object(data.edition,'bundle.edition'),
+    fragments:list(data.fragments??[],'bundle.fragments',0,50,(x,f)=>object(x,f)),
+    readingVersions:list(data.readingVersions??[],'bundle.readingVersions',0,200,(x,f)=>object(x,f)),
   };
 }
 

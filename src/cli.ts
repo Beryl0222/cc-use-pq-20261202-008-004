@@ -4,6 +4,7 @@ import { parseJson } from './http.js';
 import { key } from './input.js';
 import { need,TextError } from './model.js';
 import { verifyPacket } from './packets.js';
+import { verifyFragmentPacket } from './fragment-evidence.js';
 import { Repository } from './repository.js';
 
 function file(path:string) {
@@ -45,6 +46,40 @@ const actions:Record<string,Action>={
     }},
   replay:{args:['edition'],description:'重放归属与检索证据，核对封存结果',
     run:(repo,[id])=>repo.replay(key(id,'edition'))},
+  fregister:{args:['fragment.json'],description:'登记残片底本（页号、原始记号与候选补读）',
+    run:(repo,[input])=>repo.putFragment(file(input))},
+  fenumerate:{args:['id'],description:'枚举一套底本的全部可成立补读解释与归属分歧',
+    run:(repo,[id])=>repo.enumerateFragments(key(id,'fragment'))},
+  fcompile:{args:['id','compile.json'],description:'按 choices 编译一套补读解释并做言语分析',
+    run:(repo,[id,input])=>repo.compileFragment(key(id,'fragment'),file(input))},
+  fsearch:{args:['id','query.json'],description:'只检索残片页内纸面可见的确定内容',
+    run:(repo,[id,input])=>repo.searchFragment(key(id,'fragment'),file(input))},
+  fversion:{args:['version.json'],description:'封存下一版补读说明（可附新拓片确认）',
+    run:(repo,[input])=>repo.putReadingVersion(file(input))},
+  fsource:{args:['id','revision'],description:'查看补读版本、来源分段与对应文稿证据',
+    run:(repo,[id,revision])=>{
+      need(/^\d{1,5}$/.test(revision)&&Number(revision)>=1&&Number(revision)<=10000,
+        'invalid-revision','补读版本须为有效序号');
+      return repo.readingVersion(key(id,'fragment'),Number(revision));
+    }},
+  fpacket:{args:['id','revision','output.json'],description:'导出沿页标注可见/补读来源的残片证据包',
+    run:(repo,[id,revision,destination])=>{
+      need(/^\d{1,5}$/.test(revision)&&Number(revision)>=1&&Number(revision)<=10000,
+        'invalid-revision','补读版本须为有效序号');
+      const value=repo.fragmentPackets(key(id,'fragment'),{revision:Number(revision)});
+      writeFileSync(destination,JSON.stringify(value,null,2)+'\n',{flag:'wx'});
+      return {destination,count:value.packets.length,base:value.base};
+    }},
+  fcompare:{args:['id','before','after'],description:'对照两版补读说明：文字、归属或仅出处',
+    run:(repo,[id,before,after])=>{
+      for(const rev of [before,after]) need(/^\d{1,5}$/.test(rev)&&Number(rev)>=1&&Number(rev)<=10000,
+        'invalid-revision','补读版本须为有效序号');
+      return repo.fragmentCompare(key(id,'fragment'),Number(before),Number(after));
+    }},
+  faudit:{args:['id','audit.json'],description:'审计导出证据包或外部文本是否把猜读换成确定原字',
+    run:(repo,[id,input])=>repo.fragmentAudit(key(id,'fragment'),file(input))},
+  fquality:{args:['id','quality.json'],description:'按页/原文坐标核对人工标注，缺损区不计漏检',
+    run:(repo,[id,input])=>repo.fragmentQuality(key(id,'fragment'),file(input))},
 };
 
 function help() {
@@ -58,13 +93,20 @@ function main([name,...values]:string[]) {
   if(name==='verify') {
     need(values.length===1,'bad-arguments','verify 需要导出证据包文件');
     const raw=file(values[0]);
+    const checkOne=(packet:unknown)=>{
+      if(packet!==null&&typeof packet==='object'&&
+        (packet as {schema?:unknown}).schema==='fragment-packet-1') {
+        return verifyFragmentPacket(packet);
+      }
+      return verifyPacket(packet);
+    };
     if(raw!==null&&typeof raw==='object'&&'packets' in raw&&Array.isArray(raw.packets)) {
       need(raw.packets.length>0,'invalid-packet','证据包列表为空');
-      const checks=raw.packets.map(verifyPacket);
+      const checks=raw.packets.map(checkOne);
       console.log(JSON.stringify(checks,null,2));
       if(checks.some(check=>!check.valid)) process.exitCode=2;
     } else {
-      const check=verifyPacket(raw);
+      const check=checkOne(raw);
       console.log(JSON.stringify(check,null,2));
       if(!check.valid) process.exitCode=2;
     }
